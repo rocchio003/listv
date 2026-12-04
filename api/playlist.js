@@ -9,6 +9,10 @@ import {
   pickActive,
   testSource,
   xtStatus,
+  xtVerify,
+  xtOccupancy,
+  xtStreamDiag,
+  mapLimit,
 } from './_lib.js';
 
 export const config = { maxDuration: 60 };
@@ -72,17 +76,52 @@ export default async function handler(req, res) {
     return res.json(await Promise.all((cfg.s || []).map((s) => xtStatus(s, q.get('fresh') === '1'))));
   }
 
+  // 4b. Verifica end-to-end: quick = solo account, deep = + canali + stream
+  if (q.has('verify')) {
+    res.setHeader('Cache-Control', 'no-store');
+    const deep = q.get('deep') === '1';
+    const onlySel = q.get('sel') === '1';
+    const list = (cfg.s || []).filter((s) => (!s.t || s.t === 'xtream') && (!onlySel || s.e !== 0));
+    const out = await mapLimit(list, 6, async (s) => {
+      try {
+        const v = await xtVerify(s, deep);
+        return { n: s.n, u: s.u, a: s.a, ...v };
+      } catch (e) {
+        return { n: s.n, u: s.u, a: s.a, ok: false, verdict: 'error', why: String(e.message || e) };
+      }
+    });
+    return res.json(out);
+  }
+
+  // 4c. Campionamento occupazione: capisce se la lista è usata da altri
+  if (q.has('occ')) {
+    res.setHeader('Cache-Control', 'no-store');
+    const s = (cfg.s || [])[0];
+    if (!s) return res.status(404).send('Lista non trovata');
+    return res.json(await xtOccupancy(s));
+  }
+
+  // 4d. Diagnosi stream: prova l'URL reale del player con varianti UA/formato
+  if (q.has('diag')) {
+    res.setHeader('Cache-Control', 'no-store');
+    const s = (cfg.s || [])[Math.max(0, +q.get('diag') || 0)];
+    if (!s) return res.status(404).json({ ok: false, why: 'Lista non trovata' });
+    return res.json(await xtStreamDiag(s));
+  }
+
   // 5. Anteprima / Verifica reale della playlist unita (usata dal pannello per confermare che funziona)
   if (q.has('preview')) {
     res.setHeader('Cache-Control', 'no-store');
     const { mode, act, skipped } = await pickActive(cfg, true);
-    const results = await Promise.all(
-      act.map((s) =>
-        collect(s)
-          .then((r) => ({ s, r }))
-          .catch((e) => ({ s, err: String(e.message || e) }))
-      )
-    );
+    const results = await mapLimit(act, 6, async (s) => {
+      try {
+        const items = await collect(s);
+        const v = await xtVerify(s, true, items);
+        return { s, items, v };
+      } catch (e) {
+        return { s, err: String(e.message || e) };
+      }
+    });
 
     const used = [];
     const errors = [];
@@ -94,8 +133,12 @@ export default async function handler(req, res) {
         errors.push({ n: item.s.n, error: item.err });
         continue;
       }
+      if (!item.v.ok) {
+        errors.push({ n: item.s.n, error: item.v.why || item.v.verdict });
+        continue;
+      }
       const lab = String(item.s.n || '').replace(/"/g, "'");
-      const { kept, fallenBack } = filterSource(item.s, item.r);
+      const { kept, fallenBack } = filterSource(item.s, item.items);
       const gSet = new Set();
       for (const c of kept) {
         const gOut = item.s.pf ? `${lab} | ${c.group}` : c.group;
@@ -107,6 +150,7 @@ export default async function handler(req, res) {
         n: item.s.n,
         channels: kept.length,
         groups: gSet.size,
+        stream: item.v.probeSkipped ? 'skip' : item.v.probe && item.v.probe.ok ? 'ok' : 'n/v',
         ...(fallenBack
           ? { warning: 'i gruppi scelti non corrispondono: inclusi tutti i canali della lista' }
           : {}),
@@ -134,7 +178,7 @@ export default async function handler(req, res) {
   res.setHeader('Content-Type', 'application/x-mpegURL; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
 
-  const { act, notes } = await pickActive(cfg, false);
+  const { act, notes, skipped } = await pickActive(cfg, false);
   const ps = act.map((s) =>
     collect(s).then(
       (r) => ({ r }),
@@ -145,6 +189,9 @@ export default async function handler(req, res) {
   const epg = `${origin}/epg.xml?${q.has('k') ? 'k=' + encodeURIComponent(q.get('k')) : 'c=' + encodeURIComponent(q.get('c'))}`;
   res.write(`#EXTM3U url-tvg="${epg}" x-tvg-url="${epg}"\n`);
   if (notes) res.write(`# IPTV-HUB: ${notes.replace(/\s+/g, ' ')}\n`);
+  for (const x of skipped || []) {
+    res.write(`# SALTO ${String(x.n).replace(/\s+/g, ' ')}: ${String(x.reason).replace(/\s+/g, ' ')}\n`);
+  }
 
   for (let i = 0; i < act.length; i++) {
     const o = await ps[i];
@@ -174,7 +221,9 @@ export default async function handler(req, res) {
 
     let chunk = '';
     for (const c of kept) {
-      chunk += formatInf(c) + '\n' + c.extra + c.url + '\n';
+      // #EXTVLCOPT è ignorato dai player che non lo supportano, ma aiuta VLC/TiviMate
+      // quando il provider filtra per User-Agent e il player userebbe un UA bloccato.
+      chunk += formatInf(c) + '\n' + c.extra + '#EXTVLCOPT:http-user-agent=VLC/3.0.20\n' + c.url + '\n';
       if (chunk.length > 131072) {
         res.write(chunk);
         chunk = '';

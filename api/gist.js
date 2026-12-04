@@ -22,8 +22,11 @@ function extractXtream(d) {
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const pw = process.env.ADMIN_PASSWORD;
-  if (!pw || req.headers['x-admin'] !== pw) {
-    return res.status(401).json({ ok: false, error: 'Password errata' });
+  if (!pw) {
+    return res.status(503).json({ ok: false, code: 'NO_ADMIN_PW', error: 'ADMIN_PASSWORD non impostata su Vercel' });
+  }
+  if (req.headers['x-admin'] !== pw) {
+    return res.status(401).json({ ok: false, code: 'BAD_PW', error: 'Password errata' });
   }
 
   const id = process.env.GIST_ID;

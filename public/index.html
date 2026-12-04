@@ -178,7 +178,10 @@ button.x:hover{opacity:1;filter:none;background:rgba(128,128,128,.18)}
 <div class="card">
   <div class="between">
     <div class="stats" id="statsBar"></div>
-    <button id="btnChkAll" onclick="chkAll(true)">🔍 Controlla stato tutte</button>
+    <div class="row">
+      <button id="btnChkAll" class="sec sm" onclick="chkAll(false)">🔍 Controlla stato tutte</button>
+      <button id="btnDeep" class="sm" onclick="chkAll(true)">✅ Verifica completa (selezionate)</button>
+    </div>
   </div>
   <div class="between" style="margin-top:8px">
     <div class="tabs" id="filterTabs">
@@ -303,6 +306,7 @@ let cloud = false;
 let saveTimer = null;
 let filterMode = 'all';
 const ST = {}; // status cache in pagina per host|user
+let lastCheckAt = null; // timestamp dell'ultima verifica completata
 const OPEN = { groups: null, edit: null }; // indice lista con pannello aperto
 const GRP_CACHE = {}; // cache gruppi caricati per indice lista
 const GRP_SEARCH = {}; // testo filtro gruppi per indice lista
@@ -326,7 +330,7 @@ async function apiConfig(method, body) {
 
 async function boot() {
   if (!P) {
-    showAuth('Accedi con la tua password admin', 'Inserisci ADMIN_PASSWORD impostata su Vercel per sbloccare il salvataggio fisso e il Gist.', true);
+    showAuth('Accedi con la tua password admin', 'Inserisci ADMIN_PASSWORD impostata su Vercel. La password serve per leggere il Gist; Redis è necessario solo per il salvataggio fisso (opzionale).', true);
     renderAll();
     if (D.s.length) chkAll(false);
     return;
@@ -358,9 +362,23 @@ async function boot() {
       P = '';
       showAuth('Password errata', 'Inserisci la password ADMIN_PASSWORD corretta oppure continua in modalità locale.', true);
       setCloudBadge('🔒 Accesso richiesto', 'b-warn');
-    } else {
-      showAuth('Configurazione Vercel incompleta', `${j.error || 'Errore server'}. Finché non la completi puoi comunque usare la modalità locale.`, false);
+    } else if (j.code === 'NO_ADMIN_PW') {
+      showAuth(
+        'ADMIN_PASSWORD non impostata',
+        'Su Vercel manca la variabile ADMIN_PASSWORD: senza di essa non si può leggere né il Gist né salvare. Puoi comunque usare la modalità locale.',
+        false
+      );
       setCloudBadge('⚠️ Solo locale', 'b-warn');
+    } else {
+      // Redis non collegato (o errore DB): la password è comunque valida, quindi il Gist si può leggere.
+      $('btnLogout').classList.remove('hidden');
+      showAuth(
+        'Redis non collegato',
+        `${j.error || 'Errore server'}. Il Gist si può leggere lo stesso con la password; il salvataggio resta solo su questo dispositivo.`,
+        false
+      );
+      setCloudBadge('💾 Locale — Gist attivo', 'b-warn');
+      await gsync(true);
     }
   } catch {
     showAuth('Server non raggiungibile', 'Controlla che il deploy su Vercel sia attivo o continua in modalità locale.', false);
@@ -446,21 +464,37 @@ function mergeGist(gs) {
 }
 
 async function gsync(auto) {
-  if (!cloud) {
-    if (!auto) alert('Per leggere il Gist devi prima accedere con la password admin e collegare Redis su Vercel.');
+  const info = $('gistInfo');
+  if (!P) {
+    if (!auto) {
+      alert('Inserisci prima la password admin (ADMIN_PASSWORD) per leggere il Gist. Redis non è necessario.');
+      showAuth('Accesso richiesto', 'La lettura del Gist richiede solo la password admin (ADMIN_PASSWORD). Redis non è necessario.', true);
+    }
     return;
   }
-  const info = $('gistInfo');
   info.textContent = '🔄 Sincronizzazione dal Gist in corso…';
   try {
     const r = await fetch('/api/gist', { headers: { 'x-admin': P } });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.ok) {
-      info.textContent = '⚠️ Errore Gist: ' + (j.error || r.status);
+      const msg = j.error || 'HTTP ' + r.status;
+      info.textContent = '⚠️ Errore Gist: ' + msg;
+      if (r.status === 401) {
+        localStorage.removeItem('p');
+        P = '';
+        if (!auto) {
+          alert('Password admin rifiutata: ' + msg + '\nControlla la variabile ADMIN_PASSWORD su Vercel.');
+          showAuth('Password errata', 'Controlla ADMIN_PASSWORD su Vercel e riprova.', true);
+        }
+      } else if (!auto) {
+        alert('Errore Gist: ' + msg);
+      }
       return;
     }
     if (!j.configured) {
-      info.textContent = 'ℹ️ Gist non collegato: imposta GIST_ID su Vercel se vuoi importare le liste dal tuo Gist.';
+      const msg = j.message || 'Imposta GIST_ID su Vercel per importare le liste dal tuo Gist.';
+      info.textContent = 'ℹ️ ' + msg;
+      if (!auto) alert(msg);
       return;
     }
     const m = mergeGist(j.s || []);
@@ -470,6 +504,7 @@ async function gsync(auto) {
     if (!auto && D.s.length) chkAll(false);
   } catch {
     info.textContent = '⚠️ Impossibile contattare /api/gist';
+    if (!auto) alert('Impossibile contattare /api/gist');
   }
 }
 
@@ -533,13 +568,51 @@ async function updateLinks() {
 function statusBadgeHtml(st) {
   if (!st) return '<span class="badge">⚪ Non controllata</span>';
   if (st.loading) return '<span class="badge b-info">⏳ Controllo…</span>';
-  if (st.err) return `<span class="badge b-err">⚠️ ${esc(st.err)}</span>`;
-  const exp = st.exp ? ` · scade ${fmtDate(st.exp)}` : '';
-  const ms = st.ms ? ` · ${st.ms}ms` : '';
-  if (st.ok) return `<span class="badge b-ok">🟢 Libera ${st.cons}/${st.max}${exp}${ms}</span>`;
-  if (st.state === 'busy') return `<span class="badge b-warn">🟡 Occupata ${st.cons}/${st.max}${exp}</span>`;
-  if (st.state === 'expired') return `<span class="badge b-err">🔴 Scaduta${exp}</span>`;
-  return `<span class="badge b-err">🔴 ${esc(st.why || 'Offline')}${exp}</span>`;
+  if (st.err && !st.verdict) return `<span class="badge b-err">⚠️ ${esc(st.err)}</span>`;
+
+  const V = {
+    ready: ['b-ok', '🟢 Pronta'],
+    busy: ['b-warn', '🟡 Occupata'],
+    expired: ['b-err', '🔴 Scaduta'],
+    invalid: ['b-err', '🔴 Credenziali'],
+    disabled: ['b-err', '🔴 Disattivata'],
+    offline: ['b-err', '🔴 Offline'],
+    no_channels: ['b-err', '🔴 Nessun canale'],
+    bad_format: ['b-err', '🔴 Formato'],
+    stream_dead: ['b-err', '🔴 Stream'],
+    error: ['b-err', '⚠️ Errore'],
+  };
+  const meta = V[st.verdict] || ['b-err', '⚠️ ' + (st.why || 'Errore')];
+  const parts = [meta[1]];
+
+  if (st.verdict === 'ready' || st.verdict === 'busy') {
+    const max = st.unlimited ? '∞' : st.max;
+    if (max !== undefined) parts.push(`${st.cons || 0}/${max}`);
+    if (st.verdict === 'ready' && !st.unlimited && st.free > 0) parts.push(`${st.free} liberi`);
+  }
+  if (st.verdict === 'ready' && st.channels) parts.push(`${st.channels} canali`);
+  if (st.verdict === 'ready' && st.probe && st.probe.ok) parts.push('stream OK');
+  if (st.verdict === 'ready' && st.probeSkipped) parts.push('stream non testato (slot unico)');
+  if (st.exp) parts.push(`scade ${fmtDate(st.exp)}`);
+
+  // Tempi per fase: rendono evidente se il test ha davvero lavorato.
+  const times = [];
+  if (st.ms) times.push(`account ${st.ms}ms`);
+  if (st.collectMs !== undefined) times.push(`canali ${st.collectMs}ms`);
+  if (st.probeMs !== undefined) times.push(`stream ${st.probeMs}ms`);
+  if (times.length) parts.push(times.join(' + '));
+  else if (st.totalMs) parts.push(`${st.totalMs}ms`);
+
+  const tip = [
+    st.host ? `host: ${st.host}` : '',
+    st.http ? `HTTP ${st.http}` : '',
+    st.deep ? 'test completo (account + canali + stream)' : 'solo account',
+    st.why || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return `<span class="badge ${meta[0]}" title="${esc(tip)}">${esc(parts.join(' · '))}</span>`;
 }
 
 function groupsSummary(s) {
@@ -558,16 +631,17 @@ function renderStats() {
     if (s.e !== 0) sel++;
     const st = ST[stKey(s)];
     if (!st || st.loading) continue;
-    if (st.ok) ok++;
-    else if (st.state === 'busy') busy++;
+    if (st.verdict === 'ready' || st.ok) ok++;
+    else if (st.verdict === 'busy') busy++;
     else bad++;
   }
   $('statsBar').innerHTML = `
     <span class="badge">Totale: ${total}</span>
-    <span class="badge b-ok">🟢 Libere: ${ok}</span>
+    <span class="badge b-ok">🟢 Pronte: ${ok}</span>
     <span class="badge b-warn">🟡 Occupate: ${busy}</span>
-    <span class="badge b-err">🔴 Scadute/Offline: ${bad}</span>
+    <span class="badge b-err">🔴 Non valide: ${bad}</span>
     <span class="badge b-info">✓ Selezionate: ${sel}</span>
+    ${lastCheckAt ? `<span class="badge" title="Ora dell'ultima verifica completata">🕒 ${new Date(lastCheckAt).toLocaleTimeString('it-IT')}</span>` : ''}
   `;
 }
 
@@ -583,7 +657,7 @@ function renderList() {
 
   D.s.forEach((s, i) => {
     const st = ST[stKey(s)];
-    if (filterMode === 'ok' && !(st && st.ok)) return;
+    if (filterMode === 'ok' && !(st && (st.verdict === 'ready' || st.ok))) return;
     if (filterMode === 'sel' && s.e === 0) return;
     if (q && !`${s.n} ${s.u} ${s.a}`.toLowerCase().includes(q)) return;
 
@@ -597,10 +671,12 @@ function renderList() {
               <div class="src-title" title="${esc(s.n)}">${esc(niceName(s))}</div>
               <div id="badge-${i}">${statusBadgeHtml(st)}</div>
             </div>
-            <div class="src-host">${esc(s.u)} · utente: ${esc(s.a)} · <b>${groupsSummary(s)}</b></div>
+            <div class="src-host">${esc(s.u)} · utente: ${esc(s.a)} · <b>${groupsSummary(s)}</b> · output: <b>${esc(s.of || 'ts')}</b></div>
             <div class="row" style="margin-top:8px">
               <button class="sec sm" onclick="openGroups(${i})">📂 Scegli gruppi</button>
               <button class="sec sm" onclick="checkOne(${i}, true)">🔍 Testa</button>
+              <button class="sec sm" onclick="occOne(${i})" title="Verifica se è occupata da altri utenti">👥</button>
+              <button class="sec sm" onclick="diagOne(${i})" title="Prova lo stream con formati e User-Agent diversi">🩺 Diagnosi stream</button>
               <label class="row muted" style="gap:4px;cursor:pointer" title="Prefisso nome lista davanti al gruppo">
                 <input type="checkbox" style="width:auto" ${s.pf ? 'checked' : ''} onchange="D.s[${i}].pf=this.checked?1:0;saveAndRefresh()">
                 prefisso gruppo
@@ -667,6 +743,13 @@ function renderEditHtml(i) {
         <input id="ea-${i}" value="${esc(s.a)}" placeholder="Username" style="flex:1">
         <input id="ep-${i}" value="${esc(s.p)}" placeholder="Password" style="flex:1">
       </div>
+      <label class="row muted" style="gap:6px">
+        Formato stream
+        <select onchange="D.s[${i}].of=this.value;saveAndRefresh();renderList()">
+          <option value="ts" ${(s.of || 'ts') === 'ts' ? 'selected' : ''}>TS (.ts)</option>
+          <option value="m3u8" ${s.of === 'm3u8' ? 'selected' : ''}>HLS (.m3u8)</option>
+        </select>
+      </label>
       <div class="row">
         <button class="sm" onclick="applyEdit(${i})">Salva modifiche</button>
         <button class="sec sm" onclick="OPEN.edit=null;renderList()">Chiudi</button>
@@ -967,17 +1050,18 @@ function renderMode() {
         let note = '⏳ stato da controllare';
         let cls = '';
         if (st && !st.loading) {
-          if (st.ok) {
+          if (st.verdict === 'ready' || st.ok) {
             if (used < limit) {
               used++;
-              note = '✓ entrerà nella playlist';
+              const max = st.unlimited ? '∞' : st.max;
+              note = `✓ entrerà (${st.cons || 0}/${max})`;
               cls = 'b-ok';
             } else {
               note = 'di riserva (libera)';
             }
           } else {
-            note = 'esclusa (' + (st.why || 'non disponibile') + ')';
-            cls = 'b-err';
+            note = 'esclusa (' + (st.why || st.verdict || 'non disponibile') + ')';
+            cls = st.verdict === 'busy' ? 'b-warn' : 'b-err';
           }
         }
         return `<div class="row" style="margin:4px 0"><span class="badge ${cls}">${esc(note)}</span> <b>${esc(niceName(s))}</b></div>`;
@@ -1010,19 +1094,22 @@ async function pickFirstFree() {
     await chkAll(false);
   }
 
-  let n = 0;
-  D.s.forEach((s) => {
+  // Preferisce le liste pronte con più slot liberi, poi l'ordine originale.
+  const ready = [];
+  D.s.forEach((s, i) => {
     const st = ST[stKey(s)];
-    const free = st && !st.loading && st.ok;
-    const take = free && n < limit;
-    if (take) n++;
-    s.e = take ? 1 : 0;
+    if (st && !st.loading && (st.verdict === 'ready' || st.ok)) {
+      ready.push({ i, free: st.unlimited ? 1e9 : st.free || 0 });
+    }
   });
+  ready.sort((a, b) => b.free - a.free || a.i - b.i);
+  const pick = new Set(ready.slice(0, limit).map((x) => x.i));
+  D.s.forEach((s, i) => (s.e = pick.has(i) ? 1 : 0));
   saveAndRefresh();
   renderList();
 
-  if (!n) {
-    alert('Nessuna lista risulta libera in questo momento. Controlla lo stato oppure spunta a mano le liste che vuoi unire.');
+  if (!pick.size) {
+    alert('Nessuna lista risulta pronta in questo momento. Controlla lo stato oppure spunta a mano le liste che vuoi unire.');
   }
 }
 
@@ -1032,9 +1119,64 @@ function clearSelection() {
   renderList();
 }
 
-// ---- Controllo stato Xtream ----
-async function checkOne(i, fresh = true) {
+// ---- Verifica Xtream (account + canali + stream) ----
+async function verifyBatch(deep, onlySel) {
+  const sources = D.s.filter((s) => !onlySel || s.e !== 0);
+  if (!sources.length) {
+    if (deep) alert('Seleziona prima le liste da verificare.');
+    return;
+  }
+  const btn1 = $('btnChkAll'), btn2 = $('btnDeep');
+  if (btn1) btn1.disabled = true;
+  if (btn2) btn2.disabled = true;
+  sources.forEach((s) => (ST[stKey(s)] = { loading: true }));
+  renderList();
+
+  try {
+    const tok = await enc({ s: sources.map((s) => ({ t: 'xtream', n: s.n, u: s.u, a: s.a, p: s.p })) });
+    const r = await fetch(`/api/playlist?verify=1${deep ? '&deep=1' : ''}&c=${tok}`, {
+      signal: AbortSignal.timeout(deep ? 60000 : Math.min(55000, 8000 + sources.length * 1500)),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const arr = await r.json();
+    let changed = false;
+    arr.forEach((v, i) => {
+      const s = sources[i];
+      if (!s) return;
+      ST[stKey(s)] = v;
+      // Se il pannello dichiara solo m3u8, o se il probe TS fallisce ma HLS funziona,
+      // memorizza il formato giusto (altrimenti il player prende 403 sugli .ts).
+      const wantOf =
+        v.verdict === 'ready' && v.suggestOf
+          ? v.suggestOf
+          : v.formats && !v.formats.includes('ts') && v.formats.includes('m3u8')
+          ? 'm3u8'
+          : null;
+      if (wantOf && s.of !== wantOf) {
+        s.of = wantOf;
+        changed = true;
+      }
+    });
+    if (changed) saveAndRefresh();
+  } catch (e) {
+    const msg = e.name === 'TimeoutError' ? 'timeout' : e.message || 'errore rete';
+    sources.forEach((s) => (ST[stKey(s)] = { err: msg }));
+  }
+
+  if (btn1) btn1.disabled = false;
+  if (btn2) btn2.disabled = false;
+  lastCheckAt = Date.now();
+  renderList();
+  renderMode();
+}
+
+async function chkAll(deep = false) {
+  await verifyBatch(!!deep, !!deep);
+}
+
+async function checkOne(i, deep = true) {
   const s = D.s[i];
+  if (!s) return;
   const key = stKey(s);
   ST[key] = { loading: true };
   updateOneBadge(i);
@@ -1043,30 +1185,107 @@ async function checkOne(i, fresh = true) {
 
   try {
     const tok = await enc({ s: [{ t: 'xtream', n: s.n, u: s.u, a: s.a, p: s.p }] });
-    const r = await fetch(`/api/playlist?status=1${fresh ? '&fresh=1' : ''}&c=${tok}`, { signal: AbortSignal.timeout(15000) });
+    const r = await fetch(`/api/playlist?verify=1${deep ? '&deep=1' : ''}&c=${tok}`, {
+      signal: AbortSignal.timeout(deep ? 45000 : 20000),
+    });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const arr = await r.json();
     ST[key] = arr[0] || { err: 'risposta vuota' };
+    const v = ST[key];
+    const wantOf =
+      v.verdict === 'ready' && v.suggestOf
+        ? v.suggestOf
+        : v.formats && !v.formats.includes('ts') && v.formats.includes('m3u8')
+        ? 'm3u8'
+        : null;
+    if (wantOf && s.of !== wantOf) {
+      s.of = wantOf;
+      saveAndRefresh();
+    }
   } catch (e) {
-    ST[key] = { err: e.name === 'TimeoutError' ? 'timeout >15s' : 'server non raggiungibile' };
+    ST[key] = { err: e.name === 'TimeoutError' ? 'timeout' : e.message || 'server non raggiungibile' };
   }
 
+  lastCheckAt = Date.now();
   updateOneBadge(i);
   renderStats();
   renderMode();
 }
 
+// Controlla se l'account è occupato da altri: campiona active_cons nel tempo.
+async function occOne(i) {
+  const s = D.s[i];
+  if (!s) return;
+  try {
+    const tok = await enc({ s: [{ t: 'xtream', n: s.n, u: s.u, a: s.a, p: s.p }] });
+    const r = await fetch(`/api/playlist?occ=1&c=${tok}`, { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error(await r.text());
+    const j = await r.json();
+    const label =
+      {
+        free: '🟢 libera',
+        external: '🟡 occupata (uso esterno o sessione zombie)',
+        fluctuating: '🟠 probabile condivisione',
+        active: '🔵 connessione attiva',
+        unknown: '⚪ non determinabile',
+      }[j.occupancy] || j.occupancy;
+    const max = j.unlimited ? '∞' : j.max;
+    alert(
+      `Occupazione: ${label}\n` +
+        `Campioni: ${(j.samples || []).join(' → ')} (connessioni)\n` +
+        `Stato: ${j.cons || 0}/${max}${j.exp ? ' · scade ' + fmtDate(j.exp) : ''}\n\n` +
+        (j.note || j.why || '')
+    );
+  } catch (e) {
+    alert('Errore occupazione: ' + (e.message || e));
+  }
+}
+
+// Diagnosi stream: prova lo stesso URL che userà il player con formati/UA diversi.
+async function diagOne(i) {
+  const s = D.s[i];
+  if (!s) return;
+  try {
+    const tok = await enc({ s: [{ t: 'xtream', n: s.n, u: s.u, a: s.a, p: s.p, of: s.of }] });
+    const r = await fetch(`/api/playlist?diag=0&c=${tok}`, { signal: AbortSignal.timeout(45000) });
+    if (!r.ok) throw new Error(await r.text());
+    const j = await r.json();
+    if (!j.variants || !j.variants.length) {
+      alert(`Diagnosi stream — ${s.n}\n\n${j.why || 'Nessuna variante testata.'}`);
+      return;
+    }
+    const lines = j.variants.map(
+      (v) =>
+        `${v.ok ? '✅' : '❌'} ${v.label}: ${v.http ? 'HTTP ' + v.http : v.why}` +
+        (v.kind ? ' · ' + v.kind : '') +
+        (v.ct ? ' · ' + v.ct : '')
+    );
+    const winner = j.variants.find((v) => v.ok);
+    const hlsWorks = j.variants.some((v) => v.ok && /m3u8/i.test(v.label));
+    const tsWorks = j.variants.some((v) => v.ok && /originale/i.test(v.label));
+    alert(
+      `Diagnosi stream — ${j.channel || s.n}\n` +
+        `Gruppo: ${j.group || '-'}\n` +
+        `URL: ${j.url || '-'}\n\n` +
+        lines.join('\n') +
+        `\n\n${winner ? 'Il provider accetta: ' + winner.label : 'Nessuna variante accettata dal server.'}` +
+        (hlsWorks && !tsWorks ? '\n➡️ Solo HLS funziona: conviene impostare output=m3u8.' : '')
+    );
+    if (hlsWorks && !tsWorks && s.of !== 'm3u8') {
+      if (confirm('Il formato TS dà errore ma HLS (.m3u8) funziona.\nImposto questa lista su output=m3u8?')) {
+        s.of = 'm3u8';
+        saveAndRefresh();
+        renderList();
+      }
+    }
+  } catch (e) {
+    alert('Errore diagnosi: ' + (e.message || e));
+  }
+}
+
 function updateOneBadge(i) {
   const el = $('badge-' + i);
   if (el && D.s[i]) el.innerHTML = statusBadgeHtml(ST[stKey(D.s[i])]);
-}
-
-async function chkAll(fresh = true) {
-  if (!D.s.length) return;
-  $('btnChkAll').disabled = true;
-  await Promise.all(D.s.map((_, i) => checkOne(i, fresh)));
-  $('btnChkAll').disabled = false;
-  if (filterMode !== 'all') renderList();
 }
 
 // ---- Aggiunta manuale ----
@@ -1129,8 +1348,14 @@ async function verifyPlaylist() {
     const usedHtml = (j.used || [])
       .map((u) => {
         const warn = u.warning ? ` ⚠️ ${esc(u.warning)}` : '';
+        const stream =
+          u.stream === 'ok'
+            ? ' · stream OK'
+            : u.stream === 'skip'
+            ? ' · stream non testato (slot unico)'
+            : '';
         return u.channels
-          ? `<span class="badge b-ok">✓ ${esc(u.n)}: ${u.channels} canali in ${u.groups} gruppi${warn}</span>`
+          ? `<span class="badge b-ok">✓ ${esc(u.n)}: ${u.channels} canali in ${u.groups} gruppi${stream}${warn}</span>`
           : `<span class="badge b-err">❌ ${esc(u.n)}: 0 canali${warn}</span>`;
       })
       .join(' ');

@@ -21,8 +21,9 @@ export const cleanBase = (u) => String(u || '').trim().replace(/\/+$/, '');
 // type=m3u_plus -> include group-title e attributi (necessari per i gruppi).
 // NB: type=m3u (solo live) su molti pannelli omette group-title e i canali finiscono
 // tutti in "Senza gruppo": per questo si usa m3u_plus.
+// output: ts di default; s.of permette di forzare m3u8.
 export const xtM3uUrl = (s) =>
-  `${cleanBase(s.u)}/get.php?username=${encodeURIComponent(s.a)}&password=${encodeURIComponent(s.p)}&type=m3u_plus&output=ts`;
+  `${cleanBase(s.u)}/get.php?username=${encodeURIComponent(s.a)}&password=${encodeURIComponent(s.p)}&type=m3u_plus&output=${s.of || 'ts'}`;
 
 export const xtEpgUrl = (s) =>
   `${cleanBase(s.u)}/xmltv.php?username=${encodeURIComponent(s.a)}&password=${encodeURIComponent(s.p)}`;
@@ -131,13 +132,34 @@ async function collectViaApi(s) {
   });
 }
 
+// Allinea le URL dei canali al formato HLS quando il provider accetta solo m3u8:
+// alcuni pannelli restituiscono .ts anche con output=m3u8, e quei .ts danno 403.
+const toHls = (items) =>
+  items.map((c) =>
+    c.url && /\.ts(\?|$)/i.test(c.url) ? { ...c, url: c.url.replace(/\.ts(\?|$)/i, '.m3u8$1') } : c
+  );
+
 export async function collect(s) {
-  const { txt, notes } = await getM3uText(s);
-  if (txt) return parseM3U(txt);
+  const first = s.of || 'ts';
+  const other = first === 'm3u8' ? 'ts' : 'm3u8';
+  let res = await getM3uText({ ...s, of: first });
+  let usedOf = first;
+  if (!res.txt) {
+    const alt = await getM3uText({ ...s, of: other });
+    if (alt.txt) {
+      res = alt;
+      usedOf = other;
+    }
+  }
+  if (res.txt) {
+    const items = parseM3U(res.txt);
+    return usedOf === 'm3u8' ? toHls(items) : items;
+  }
   try {
-    return await collectViaApi(s);
+    const items = await collectViaApi(s);
+    return (s.of || 'ts') === 'm3u8' ? toHls(items) : items;
   } catch (e) {
-    const why = [e.message || String(e), ...notes].join(' · ');
+    const why = [e.message || String(e), ...res.notes].join(' · ');
     throw new Error(`bloccata dal provider: ${why}`);
   }
 }
@@ -297,6 +319,21 @@ export function applyOv(inf, o) {
 // ---- Stato account Xtream ----
 const stCache = new Map();
 
+// Esegue fn su items con concorrenza limitata (evita di saturare le invocazioni).
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) break;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 export async function xtStatus(s, fresh = false) {
   const key = `${cleanBase(s.u)}|${s.a}`;
   const hit = stCache.get(key);
@@ -308,30 +345,36 @@ export async function xtStatus(s, fresh = false) {
     const r = await get(xtApiUrl(s), {}, 9000);
     const ms = Date.now() - t0;
     if (!r.ok) {
-      v = { ok: false, state: 'offline', why: `HTTP ${r.status}`, ms };
+      v = { ok: false, state: 'offline', verdict: 'offline', why: `HTTP ${r.status}`, http: r.status, ms };
     } else {
       const data = await r.json().catch(() => null);
       const u = data && data.user_info;
       if (!u || +u.auth !== 1) {
-        v = { ok: false, state: 'disabled', why: 'credenziali non valide', ms };
+        v = { ok: false, state: 'disabled', verdict: 'invalid', why: 'credenziali non valide', ms };
       } else {
         const exp = +u.exp_date ? +u.exp_date * 1000 : null;
         const cons = +u.active_cons || 0;
-        const max = u.max_connections === undefined || u.max_connections === null ? 1 : +u.max_connections;
+        // Su molti pannelli max_connections = 0 significa "illimitate", non "satura".
+        const rawMax = u.max_connections;
+        const unlimited = rawMax === undefined || rawMax === null || +rawMax === 0;
+        const max = unlimited ? 0 : +rawMax;
+        const free = unlimited ? 0 : Math.max(0, max - cons);
+        const formats = Array.isArray(u.allowed_output_formats) ? u.allowed_output_formats.map(String) : null;
         const st = String(u.status || 'Active').toLowerCase();
 
-        v = { ok: true, state: 'online', exp, cons, max, ms };
+        v = { ok: true, state: 'online', verdict: 'ready', why: '', http: r.status, exp, cons, max, unlimited, free, formats, ms };
         if (st !== 'active') {
           const map = { expired: 'scaduta', disabled: 'disattivata', banned: 'bloccata' };
           Object.assign(v, {
             ok: false,
             state: st === 'expired' ? 'expired' : 'disabled',
+            verdict: st === 'expired' ? 'expired' : 'disabled',
             why: map[st] || 'account ' + st,
           });
         } else if (exp && exp < Date.now()) {
-          Object.assign(v, { ok: false, state: 'expired', why: 'scaduta' });
-        } else if (max === 0 || cons >= max) {
-          Object.assign(v, { ok: false, state: 'busy', why: 'occupata' });
+          Object.assign(v, { ok: false, state: 'expired', verdict: 'expired', why: 'scaduta' });
+        } else if (!unlimited && cons >= max) {
+          Object.assign(v, { ok: false, state: 'busy', verdict: 'busy', why: 'occupata' });
         }
       }
     }
@@ -340,6 +383,7 @@ export async function xtStatus(s, fresh = false) {
     v = {
       ok: false,
       state: 'offline',
+      verdict: 'offline',
       why: e && e.name === 'TimeoutError' ? 'timeout (>9s)' : 'offline / bloccata',
       ms,
     };
@@ -348,20 +392,298 @@ export async function xtStatus(s, fresh = false) {
   return v;
 }
 
+// Prova a scaricare i primi byte del flusso: conferma MPEG-TS / HLS, scarta HTML d'errore.
+// Riporta anche status HTTP e content-type per capire il motivo di un 403.
+async function probeUrl(url, ua = 'VLC/3.0.20', ms = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': ua, Range: 'bytes=0-4095' },
+      signal: ctrl.signal,
+      redirect: 'follow',
+    });
+    const ct = String(r.headers.get('content-type') || '').toLowerCase();
+    if (!r.ok) return { ok: false, http: r.status, ct, why: `HTTP ${r.status}` };
+    const reader = r.body.getReader();
+    const { value, done } = await reader.read();
+    reader.cancel().catch(() => {});
+    if (done || !value || !value.length) return { ok: false, http: r.status, ct, why: 'stream vuoto' };
+    if (ct.includes('mpegurl') || ct.includes('m3u8')) {
+      const head = new TextDecoder().decode(value.slice(0, 32));
+      return head.includes('#EXTM3U')
+        ? { ok: true, http: r.status, ct, kind: 'hls', why: 'HLS' }
+        : { ok: false, http: r.status, ct, why: 'playlist non valida' };
+    }
+    if (value[0] === 0x47) return { ok: true, http: r.status, ct, kind: 'ts', why: 'MPEG-TS' };
+    const head = new TextDecoder().decode(value.slice(0, 64)).trim();
+    if (head.startsWith('<')) return { ok: false, http: r.status, ct, why: 'HTML (errore provider)' };
+    return { ok: true, http: r.status, ct, kind: 'data', why: 'flusso dati' };
+  } catch (e) {
+    return { ok: false, http: 0, ct: '', why: e && e.name === 'AbortError' ? 'timeout' : 'non raggiungibile' };
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort();
+  }
+}
+
+// Wrapper storico: serve solo a sapere sì/no.
+const probeStream = (url) => probeUrl(url);
+
+// Varianti della stessa URL: formato (.ts/.m3u8) e User-Agent.
+// Serve a capire se il 403 dipende dal formato o dal client.
+function urlVariants(u) {
+  const out = [];
+  const add = (url, ua, label) => {
+    if (!out.some((x) => x.url === url && x.ua === ua)) out.push({ url, ua, label });
+  };
+  add(u, 'VLC/3.0.20', 'originale · UA VLC');
+  add(u, 'Mozilla/5.0', 'originale · UA browser');
+  const hls = u.replace(/\.ts(\?|$)/i, '.m3u8$1');
+  if (hls !== u) {
+    add(hls, 'VLC/3.0.20', 'HLS .m3u8 · UA VLC');
+    add(hls, 'Mozilla/5.0', 'HLS .m3u8 · UA browser');
+  }
+  return out;
+}
+
+// Verifica a due livelli:
+//  - quick: stato account da player_api (online / scaduta / occupata / credenziali / offline)
+//  - deep:  + formato supportato, get.php con #EXTINF e probe del primo canale
+export async function xtVerify(s, deep = false, items = null) {
+  const t0 = Date.now();
+  const base = await xtStatus(s, true);
+  const host = cleanBase(s.u);
+  const out = { ...base, host, checkMs: Date.now() - t0 };
+  if (!base.ok) return out;
+
+  if (base.formats && !base.formats.includes('ts') && !base.formats.includes('m3u8')) {
+    return {
+      ...out,
+      ok: false,
+      verdict: 'bad_format',
+      why: 'formato output non supportato (' + base.formats.join(', ') + ')',
+    };
+  }
+  if (!deep) return out;
+  out.deep = true;
+
+  const onlyHls = !!(base.formats && !base.formats.includes('ts') && base.formats.includes('m3u8'));
+  const collectSrc = onlyHls ? { ...s, of: 'm3u8' } : s;
+
+  let list = items;
+  let collectMs;
+  if (!list) {
+    const c0 = Date.now();
+    try {
+      list = await collect(collectSrc);
+    } catch (e) {
+      return {
+        ...out,
+        ok: false,
+        verdict: 'no_channels',
+        why: String(e.message || e),
+        collectMs: Date.now() - c0,
+      };
+    }
+    collectMs = Date.now() - c0;
+    out.collectMs = collectMs;
+  }
+  const allowed = list.filter((c) => groupAllowed(s, c.group));
+  if (!allowed.length) {
+    return { ...out, ok: false, verdict: 'no_channels', why: 'nessun canale nei gruppi scelti' };
+  }
+  const groups = new Set(allowed.map((c) => c.group)).size;
+
+  // Non aprire lo stream se il test lascerebbe 0 slot liberi: altrimenti il player
+  // verrebbe rifiutato ("accesso negato" / max connessioni) subito dopo la verifica.
+  const canProbe = base.unlimited || (base.free || 0) >= 2;
+  if (!canProbe) {
+    return {
+      ...out,
+      verdict: 'ready',
+      channels: allowed.length,
+      groups,
+      probeSkipped: true,
+      probe: { ok: null, why: 'non testato: il test occuperebbe l’ultimo slot libero' },
+      suggestOf: onlyHls ? 'm3u8' : undefined,
+      totalMs: Date.now() - t0,
+    };
+  }
+
+  const p0 = Date.now();
+  const probe = await probeStream(allowed[0].url);
+  let probeMs = Date.now() - p0;
+  if (probe.ok) {
+    return {
+      ...out,
+      verdict: 'ready',
+      channels: allowed.length,
+      groups,
+      probe,
+      probeMs,
+      suggestOf: onlyHls ? 'm3u8' : undefined,
+      totalMs: Date.now() - t0,
+    };
+  }
+
+  // Il provider può rifiutare il formato .ts (403) anche se l'account è attivo.
+  // Riprova in HLS prima di dichiarare la lista rotta.
+  const hlsUrl = allowed[0].url.replace(/\.ts(\?|$)/i, '.m3u8$1');
+  if (hlsUrl !== allowed[0].url) {
+    const p1 = Date.now();
+    const probeHls = await probeUrl(hlsUrl);
+    probeMs += Date.now() - p1;
+    if (probeHls.ok) {
+      return {
+        ...out,
+        verdict: 'ready',
+        channels: allowed.length,
+        groups,
+        probe: probeHls,
+        tsProbe: probe,
+        probeMs,
+        suggestOf: 'm3u8',
+        why: '',
+        totalMs: Date.now() - t0,
+      };
+    }
+  }
+
+  return {
+    ...out,
+    ok: false,
+    verdict: 'stream_dead',
+    why: probe.why,
+    channels: allowed.length,
+    groups,
+    probe,
+    probeMs,
+    totalMs: Date.now() - t0,
+  };
+}
+
+// Diagnosi stream: prova la URL reale che finirà nel player con varianti di
+// formato e User-Agent, riportando status HTTP e tipo di risposta.
+export async function xtStreamDiag(s, items = null) {
+  const base = await xtStatus(s, true);
+  const out = { ...base, host: cleanBase(s.u), variants: [] };
+  if (!base.ok) return out;
+
+  let list = items;
+  let collectErr = null;
+  if (!list) {
+    try {
+      list = await collect(s);
+    } catch (e) {
+      collectErr = String(e.message || e);
+    }
+  }
+  const allowed = (list || []).filter((c) => groupAllowed(s, c.group));
+  if (!allowed.length) {
+    return {
+      ...out,
+      ok: false,
+      verdict: 'no_channels',
+      why: collectErr || 'nessun canale nei gruppi scelti',
+      variants: [],
+    };
+  }
+
+  const first = allowed[0];
+  // Sequenziale: ogni prova apre uno stream e su account con pochi slot non
+  // vogliamo occuparli tutti insieme.
+  const variants = await mapLimit(urlVariants(first.url), 1, async (v) => {
+    const p = await probeUrl(v.url, v.ua);
+    return {
+      label: v.label,
+      ua: v.ua,
+      url: v.url,
+      ok: p.ok,
+      http: p.http,
+      ct: p.ct,
+      kind: p.kind,
+      why: p.why,
+    };
+  });
+
+  return {
+    ...out,
+    verdict: 'ready',
+    channel: infParts(first.inf).name,
+    group: first.group,
+    url: first.url,
+    variants,
+  };
+}
+
+// Campiona active_cons nel tempo per capire se la lista è occupata da altri.
+export async function xtOccupancy(s, samples = 3, gapMs = 3500) {
+  const vals = [];
+  let last = null;
+  for (let k = 0; k < samples; k++) {
+    const v = await xtStatus(s, true);
+    if (v.verdict !== 'ready' && v.verdict !== 'busy') {
+      return { ...v, occupancy: 'unknown', samples: vals };
+    }
+    vals.push(v.cons || 0);
+    last = v;
+    if (k < samples - 1) await new Promise((r) => setTimeout(r, gapMs));
+  }
+  const mx = Math.max(...vals);
+  const mn = Math.min(...vals);
+  let occupancy = 'free';
+  let note = 'Nessuna connessione attiva: libera.';
+  if (mn > 0 && mx === mn) {
+    occupancy = 'external';
+    note = 'Connessioni attive mentre non stai riproducendo: probabile uso esterno o sessione zombie.';
+  } else if (mx > mn) {
+    occupancy = 'fluctuating';
+    note = 'Le connessioni cambiano nel tempo: probabile account condiviso o uso intermittente.';
+  } else if (mx > 0) {
+    occupancy = 'active';
+    note = 'Connessione attiva.';
+  }
+  return {
+    ok: true,
+    verdict: last.verdict,
+    occupancy,
+    note,
+    samples: vals,
+    cons: last.cons,
+    max: last.max,
+    unlimited: last.unlimited,
+    exp: last.exp,
+  };
+}
+
 // Selezione liste da includere nella playlist finale:
-// - mode === 'manual': usa esattamente le liste spuntate (s.e !== 0)
-// - mode === 'pool': tra le liste abilitate al pool (s.e !== 0), prende le prime N libere
+// - mode === 'manual': usa le liste spuntate (s.e !== 0), scartando quelle sicuramente non valide
+// - mode === 'pool': tra le liste del pool, prende le prime N libere (più slot liberi prima)
 export async function pickActive(cfg, fresh = false) {
   const all = (cfg.s || []).filter((s) => !s.t || s.t === 'xtream');
   const selected = all.filter((s) => s.e !== 0);
   const mode = cfg.mode === 'pool' ? 'pool' : 'manual';
 
   if (mode === 'manual') {
+    if (!selected.length) return { mode, act: [], skipped: [], notes: 'nessuna lista selezionata' };
+    const statuses = await mapLimit(selected, 6, (s) => xtStatus(s, fresh));
+    const act = [];
+    const skipped = [];
+    selected.forEach((s, i) => {
+      const st = statuses[i];
+      // offline/timeout lasciano il dubbio: includo comunque per non rompere una playlist valida.
+      if (st.verdict === 'expired' || st.verdict === 'invalid' || st.verdict === 'disabled' || st.verdict === 'busy') {
+        skipped.push({ n: s.n, reason: st.why || st.verdict });
+      } else {
+        act.push(s);
+      }
+    });
     return {
       mode,
-      act: selected,
-      skipped: [],
-      notes: selected.length ? `manuale: ${selected.map((s) => s.n).join(', ')}` : 'nessuna lista selezionata',
+      act,
+      skipped,
+      notes: act.length ? `manuale: ${act.map((s) => s.n).join(', ')}` : 'nessuna lista valida selezionata',
     };
   }
 
@@ -371,20 +693,20 @@ export async function pickActive(cfg, fresh = false) {
     return { mode, act: [], skipped: [], notes: 'nessuna lista nel pool' };
   }
 
-  const statuses = await Promise.all(pool.map((s) => xtStatus(s, fresh)));
-  const act = [];
+  const statuses = await mapLimit(pool, 6, (s) => xtStatus(s, fresh));
+  const ready = [];
   const skipped = [];
 
   pool.forEach((s, i) => {
     const st = statuses[i];
-    if (!st.ok) {
-      skipped.push({ n: s.n, reason: st.why + (st.max ? ` (${st.cons}/${st.max})` : '') });
-    } else if (act.length < limit) {
-      act.push(s);
-    } else {
-      skipped.push({ n: s.n, reason: 'riserva (libera)' });
-    }
+    if (st.verdict === 'ready') ready.push({ s, st });
+    else skipped.push({ n: s.n, reason: st.why || st.verdict });
   });
+
+  // Più slot liberi prima: meno rischio di trovare l'account saturo al momento del play.
+  ready.sort((a, b) => (b.st.unlimited ? 1e9 : b.st.free) - (a.st.unlimited ? 1e9 : a.st.free));
+  const act = ready.slice(0, limit).map((x) => x.s);
+  ready.slice(limit).forEach((x) => skipped.push({ n: x.s.n, reason: 'riserva (libera)' }));
 
   return {
     mode,
@@ -401,14 +723,15 @@ export async function epgUrls(cfg) {
   return [...new Set(act.map((s) => xtEpgUrl(s)))];
 }
 
-// Test rapido di una lista Xtream (usato sul bottone Testa)
+// Test completo di una lista Xtream (account + canali + stream)
 export async function testSource(s) {
   if (!s) return '❌ Nessuna lista da provare';
-  const v = await xtStatus(s, true);
+  const v = await xtVerify(s, true);
   const d = v.exp ? new Date(v.exp).toLocaleDateString('it-IT') : null;
-  if (v.ok) {
-    return `🟢 Libera (${v.cons}/${v.max} connessioni)${d ? ' · scade il ' + d : ''} · ${v.ms}ms`;
+  const max = v.unlimited ? '∞' : v.max;
+  if (v.verdict === 'ready') {
+    return `🟢 Pronta (${v.cons || 0}/${max} connessioni${v.channels ? `, ${v.channels} canali` : ''}${v.probe && v.probe.ok ? ', stream OK' : ''})${d ? ' · scade il ' + d : ''} · ${v.ms}ms`;
   }
-  const icon = v.state === 'busy' ? '🟡' : '🔴';
-  return `${icon} ${v.why}${d ? ' (scadenza ' + d + ')' : ''}${v.max ? ` · connessioni ${v.cons}/${v.max}` : ''} · ${v.ms}ms`;
+  const icon = v.verdict === 'busy' ? '🟡' : '🔴';
+  return `${icon} ${v.why || v.verdict}${d ? ' (scadenza ' + d + ')' : ''}${v.max !== undefined ? ` · connessioni ${v.cons || 0}/${max}` : ''} · ${v.ms}ms`;
 }
